@@ -100,7 +100,7 @@ async function main() {
   world.createCollider(
     RAPIER.ColliderDesc.trimesh(terrainVerts, terrainIndices)
       .setFriction(0.8)
-      .setRestitution(0.1)
+      .setRestitution(0.3)
       .setCollisionGroups(GROUP_TERRAIN),
   );
 
@@ -113,22 +113,133 @@ async function main() {
   scene.add(new THREE.AmbientLight(0xffffff, 0.4));
 
   // ============================================================
-  // BOUNDARY WALLS
+  // WATER — 体积水系统（物理层：全局水位 + 阿基米德浮力）
+  // 渲染层：简单半透明平面（Gerstner波等视觉效果待引擎层实现）
+  // ============================================================
+  const WATER_BASE_LEVEL = -1.3;
+  const WATER_CX = -6, WATER_CZ = -0.5;
+  const WATER_RADIUS = 8.25;
+
+  // 计算盆地面积（用于 Δh = V_displaced / A_basin）
+  const WATER_RES = 300;
+  const WATER_CELL_SIZE = WATER_RADIUS * 2 / WATER_RES;
+  let basinArea = 0;
+  for (let iz = 0; iz <= WATER_RES; iz++) {
+    for (let ix = 0; ix <= WATER_RES; ix++) {
+      const wx = WATER_CX + (ix / WATER_RES - 0.5) * WATER_RADIUS * 2;
+      const wz = WATER_CZ + (iz / WATER_RES - 0.5) * WATER_RADIUS * 2;
+      const dx = wx - WATER_CX, dz = wz - WATER_CZ;
+      const dist = Math.sqrt(dx * dx + dz * dz);
+      const th = heightAt(wx, wz);
+      if (dist <= WATER_RADIUS && th < WATER_BASE_LEVEL) {
+        basinArea += WATER_CELL_SIZE * WATER_CELL_SIZE;
+      }
+    }
+  }
+
+  // 水面渲染：盆地内半透明平面
+  const waterVerts: number[] = [];
+  const waterIndices: number[] = [];
+  const waterGridIndex: (number | null)[][] = [];
+  for (let iz = 0; iz <= WATER_RES; iz++) {
+    waterGridIndex[iz] = [];
+    for (let ix = 0; ix <= WATER_RES; ix++) {
+      const wx = WATER_CX + (ix / WATER_RES - 0.5) * WATER_RADIUS * 2;
+      const wz = WATER_CZ + (iz / WATER_RES - 0.5) * WATER_RADIUS * 2;
+      const dx = wx - WATER_CX, dz = wz - WATER_CZ;
+      const dist = Math.sqrt(dx * dx + dz * dz);
+      const th = heightAt(wx, wz);
+      if (dist <= WATER_RADIUS && th < WATER_BASE_LEVEL) {
+        waterGridIndex[iz][ix] = waterVerts.length / 3;
+        waterVerts.push(wx, WATER_BASE_LEVEL, wz);
+      } else {
+        waterGridIndex[iz][ix] = null;
+      }
+    }
+  }
+  for (let iz = 0; iz < WATER_RES; iz++) {
+    for (let ix = 0; ix < WATER_RES; ix++) {
+      const v00 = waterGridIndex[iz][ix];
+      const v10 = waterGridIndex[iz][ix + 1];
+      const v01 = waterGridIndex[iz + 1][ix];
+      const v11 = waterGridIndex[iz + 1][ix + 1];
+      if (v00 !== null && v10 !== null && v01 !== null) waterIndices.push(v00, v01, v10);
+      if (v10 !== null && v01 !== null && v11 !== null) waterIndices.push(v10, v01, v11);
+    }
+  }
+
+  const waterGeo = new THREE.BufferGeometry();
+  const waterPosAttr = new THREE.Float32BufferAttribute(waterVerts, 3);
+  waterGeo.setAttribute('position', waterPosAttr);
+  waterGeo.setIndex(waterIndices);
+
+  const waterMaterial = new THREE.ShaderMaterial({
+    transparent: true, side: THREE.DoubleSide, depthWrite: false,
+    uniforms: {
+      uColor: { value: new THREE.Color(0x2288cc) },
+      uOpacity: { value: 0.55 },
+      uWaterLevel: { value: WATER_BASE_LEVEL },
+    },
+    vertexShader: `
+      uniform float uWaterLevel;
+      varying vec3 vWorldPos;
+      void main() {
+        vec3 p = position;
+        p.y = uWaterLevel;
+        vec4 wp = modelMatrix * vec4(p, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying vec3 vWorldPos;
+      void main() {
+        float depthFactor = clamp((-vWorldPos.y + 1.0) / 3.0, 0.0, 1.0);
+        vec3 col = mix(uColor * 1.3, uColor * 0.6, depthFactor);
+        gl_FragColor = vec4(col, uOpacity);
+      }`,
+  });
+  const waterMesh = new THREE.Mesh(waterGeo, waterMaterial);
+  waterMesh.renderOrder = 1;
+  waterMesh.frustumCulled = false;
+  scene.add(waterMesh);
+
+  // 动态水位（物体排开水 → 水位上升）
+  let currentWaterLevel = WATER_BASE_LEVEL;
+  function updateWaterLevel(displacedVolume: number): void {
+    const deltaH = basinArea > 0 ? displacedVolume / basinArea : 0;
+    currentWaterLevel = WATER_BASE_LEVEL + deltaH;
+    waterMaterial.uniforms.uWaterLevel.value = currentWaterLevel;
+  }
+
+  // ============================================================
+  // BOUNDARY WALLS (四面 + 天空顶，完全密封)
   // ============================================================
   const HALF = SIZE / 2;
-  const WALL_H = 10;
-  const WT = 1;
+  const WALL_H = 30; // 高度30，覆盖 y=-5 到 y=25
+  const WT = 5; // 墙厚度5，防止高速隧穿
+  const WALL_Y_CENTER = 10; // 墙中心 y=10，覆盖 [-5, 25]
+
   function addWall(px: number, pz: number, sx: number, sz: number) {
     world.createCollider(
       RAPIER.ColliderDesc.cuboid(sx, WALL_H, sz)
-        .setTranslation(px, WALL_H / 2 - 2, pz)
+        .setTranslation(px, WALL_Y_CENTER, pz)
         .setCollisionGroups(GROUP_TERRAIN),
     );
   }
+  // 四面边界墙 (墙向外延伸 WT/2，包围地形)
   addWall(0, -HALF - WT / 2, HALF + WT, WT / 2);
   addWall(0, HALF + WT / 2, HALF + WT, WT / 2);
   addWall(-HALF - WT / 2, 0, WT / 2, HALF + WT);
   addWall(HALF + WT / 2, 0, WT / 2, HALF + WT);
+
+  // 天空顶 (ceiling)
+  world.createCollider(
+    RAPIER.ColliderDesc.cuboid(HALF + WT, WT / 2, HALF + WT)
+      .setTranslation(0, 25, 0)
+      .setCollisionGroups(GROUP_TERRAIN),
+  );
 
   // ============================================================
   // CHARACTER (Kinematic position-based)
@@ -163,6 +274,12 @@ async function main() {
     spawnY: number;
     disappeared: boolean;
     disappearReason: string;
+    volume: number;
+    crossSection: number;
+    physRadius: number;
+    density: number;
+    mass: number;
+    dragCd: number; // 形状阻力系数 (真实物理值)
   }
 
   const objects: ObjectInfo[] = [];
@@ -180,9 +297,11 @@ async function main() {
 
     const body = world.createRigidBody(
       RAPIER.RigidBodyDesc.dynamic()
+        .setCcdEnabled(true)
         .setTranslation(x, h + 1, z)
         .setLinearDamping(0.05)
-        .setAngularDamping(0.05),
+        .setAngularDamping(0.05)
+        .setCanSleep(false), // 禁止休眠：防止物体在空中冻结
     );
 
     let colliderDesc: RAPIER.ColliderDesc;
@@ -207,13 +326,48 @@ async function main() {
         break;
     }
 
+    // 密度 (kg/m³ in engine units): 球体轻于水(0.5)→漂浮, 其他重于水→下沉
+    // 真实参考: 木材≈0.5, 石头≈2.5, 铁≈7.8 (相对于水=1.0)
+    const densities: Record<string, number> = { box: 2.5, sphere: 0.5, cylinder: 2.0, cone: 1.8 };
+    const density = densities[type];
     colliderDesc
       .setCollisionGroups(GROUP_OBJECTS)
-      .setFriction(0.6)
-      .setRestitution(0.3)
-      .setDensity(type === 'box' ? 1 : 2);
+      .setFriction(0.5)
+      .setRestitution(0.6)
+      .setDensity(density);
 
     world.createCollider(colliderDesc, body);
+
+    // 物理属性：基于实际几何计算体积、截面积
+    let volume: number, crossSection: number, physRadius: number;
+    switch (type) {
+      case 'box':
+        volume = Math.pow(size * 2, 3);
+        crossSection = Math.pow(size * 2, 2);
+        physRadius = size; // half-extent for upright orientation
+        break;
+      case 'sphere':
+        volume = (4 / 3) * Math.PI * Math.pow(size, 3);
+        crossSection = Math.PI * Math.pow(size, 2);
+        physRadius = size;
+        break;
+      case 'cylinder': {
+        const r = size * 0.6;
+        const halfH = size;
+        volume = Math.PI * r * r * halfH * 2;
+        crossSection = Math.PI * r * r;
+        physRadius = halfH; // half-height for upright rest
+        break;
+      }
+      case 'cone': {
+        const r = size * 0.6;
+        const halfH = size;
+        volume = (1 / 3) * Math.PI * r * r * halfH * 2;
+        crossSection = Math.PI * r * r;
+        physRadius = halfH; // half-height for base-down rest
+        break;
+      }
+    }
 
     const mesh = new THREE.Mesh(
       meshGeo,
@@ -222,7 +376,14 @@ async function main() {
     mesh.castShadow = true;
     scene.add(mesh);
 
-    const info: ObjectInfo = { id, name, type, body, mesh, spawnY: h + 1, disappeared: false, disappearReason: '' };
+    // 形状阻力系数 (真实流体力学值: 球体0.47, 方块1.05, 圆柱0.82, 圆锥0.50)
+    const dragCoeffs: Record<string, number> = { box: 1.05, sphere: 0.47, cylinder: 0.82, cone: 0.50 };
+
+    const objMass = density * volume;
+    const info: ObjectInfo = {
+      id, name, type, body, mesh, spawnY: h + 1, disappeared: false, disappearReason: '',
+      volume, crossSection, physRadius, density, mass: objMass, dragCd: dragCoeffs[type],
+    };
     objects.push(info);
     return info;
   }
@@ -238,7 +399,7 @@ async function main() {
   }
 
   const spherePositions: [number, number][] = [
-    [4.5, 3.5], [-3.5, -2.5], [2.5, -4.5], [0.5, 0.5], [5.5, 5.5],
+    [4.5, 3.5], [-6, -1], [2.5, -4.5], [-5.5, 0], [5.5, 5.5],
   ];
   for (const [cx, cz] of spherePositions) {
     spawnObject('sphere', cx, cz, 0.2);
@@ -252,7 +413,7 @@ async function main() {
   }
 
   const conePositions: [number, number][] = [
-    [-5.5, 3.5], [3.5, -5.5], [-4.5, 4.5], [6.5, 0.5], [0.5, 6.5],
+    [-7, -0.5], [3.5, -5.5], [-4.5, 4.5], [6.5, 0.5], [0.5, 6.5],
   ];
   for (const [cx, cz] of conePositions) {
     spawnObject('cone', cx, cz, 0.2);
@@ -271,8 +432,7 @@ async function main() {
     for (const obj of objects) {
       const pos = obj.body.translation();
       const groundH = heightAt(pos.x, pos.z);
-      const radius = obj.type === 'sphere' || obj.type === 'cone' ? 0.2 : 0.25;
-      const onGround = Math.abs(pos.y - groundH - radius) < 0.5;
+      const onGround = Math.abs(pos.y - groundH - obj.physRadius) < 0.5;
       const statusIcon = obj.disappeared ? '❌消失' : (onGround ? '✓' : '✗悬空');
       html += `${obj.name}: Y=${pos.y.toFixed(1)} ${statusIcon}<br>`;
       if (obj.disappeared) {
@@ -330,14 +490,37 @@ async function main() {
   window.addEventListener('keydown', (e) => { keys[e.code] = true; });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
 
-  let lastClick = 0;
+  // Charge system: hold mouse to charge, release to throw
+  let chargeStart = 0;
+  let chargeMode: 'push' | 'pull' | null = null;
+  let chargeHud = document.createElement('div');
+  chargeHud.style.cssText = 'position:fixed;bottom:60px;left:50%;transform:translateX(-50%);width:200px;height:20px;background:#333;border-radius:4px;overflow:hidden;display:none;';
+  const chargeBar = document.createElement('div');
+  chargeBar.style.cssText = 'height:100%;width:0%;background:#4a8;transition:width 0.05s;';
+  chargeHud.appendChild(chargeBar);
+  document.body.appendChild(chargeHud);
+
   renderer.domElement.addEventListener('mousedown', (e) => {
-    if (Date.now() - lastClick < 200) return;
-    lastClick = Date.now();
-    if (e.button === 0) applyImpulse('push');
-    if (e.button === 2) applyImpulse('pull');
+    if (chargeMode) return; // already charging
+    chargeStart = performance.now();
+    chargeMode = e.button === 0 ? 'push' : 'pull';
+    chargeHud.style.display = 'block';
+  });
+  renderer.domElement.addEventListener('mouseup', () => {
+    if (!chargeMode) return;
+    const chargeTime = (performance.now() - chargeStart) / 1000; // seconds
+    applyImpulse(chargeMode, chargeTime);
+    chargeMode = null;
+    chargeHud.style.display = 'none';
+    chargeBar.style.width = '0%';
   });
   renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // Charge physics: v = baseV + chargeRate × t, capped at maxV
+  // Real throwing: baseball pitcher ~40 m/s, casual ~15 m/s
+  const CHARGE_BASE_V = 5;    // light tap (m/s)
+  const CHARGE_MAX_V = 30;    // full power throw (m/s)
+  const CHARGE_RATE = 16;     // velocity gain per second (m/s/s)
 
   // ============================================================
   // CAMERA
@@ -350,11 +533,13 @@ async function main() {
   // ============================================================
   const RANGE = 1.5;
 
-  function applyImpulse(mode: 'push' | 'pull') {
+  function applyImpulse(mode: 'push' | 'pull', chargeTime: number) {
     const cp = charBody.translation();
     const fwd = new THREE.Vector3(0, 0, -1).applyAxisAngle(new THREE.Vector3(0, 1, 0), camTheta);
     const dir = mode === 'push' ? fwd : fwd.clone().negate();
-    const strength = mode === 'push' ? 5 : 3;
+    const targetV = mode === 'push'
+      ? Math.min(CHARGE_BASE_V + CHARGE_RATE * chargeTime, CHARGE_MAX_V)
+      : Math.min(CHARGE_BASE_V * 0.6 + CHARGE_RATE * 0.6 * chargeTime, CHARGE_MAX_V * 0.6);
 
     for (const obj of objects) {
       if (obj.disappeared) continue;
@@ -363,8 +548,10 @@ async function main() {
       const dz = pos.z - cp.z;
       const dist = Math.sqrt(dx * dx + dz * dz);
       if (dist > RANGE) continue;
+      const m = obj.mass;
+      const liftV = mode === 'push' ? Math.min(1 + chargeTime * 2, 5) : 0;
       obj.body.applyImpulse(
-        { x: dir.x * strength, y: mode === 'push' ? 1 : 0, z: dir.z * strength },
+        { x: dir.x * m * targetV, y: m * liftV, z: dir.z * m * targetV },
         true,
       );
     }
@@ -379,7 +566,7 @@ async function main() {
   // ============================================================
   // MAIN LOOP
   // ============================================================
-  const MOVE_SPEED = 5;
+  const MOVE_SPEED = 7.5;
   let lastT = performance.now();
 
   function animate() {
@@ -407,14 +594,107 @@ async function main() {
       newZ += (dz / len) * MOVE_SPEED * dt;
     }
 
-    if (keys['KeyQ']) camTheta -= 0.04;
-    if (keys['KeyE']) camTheta += 0.04;
+    if (keys['KeyQ']) camTheta += 0.04;
+    if (keys['KeyE']) camTheta -= 0.04;
 
     const newY = heightAt(newX, newZ) + CHAR_R;
     charBody.setNextKinematicTranslation({ x: newX, y: newY, z: newZ });
 
-    // Physics step
+    // Water physics — 体积水系统（物理稳定）
+    // 浮力: F = ρ_water × V_submerged × g
+    // 阻力: F = 0.5 × ρ_water × Cd × A × v²
+    // 水位: 全局水位（物体排开水 → 水位上升）
+    const WATER_DENSITY = 1.0;
+    const waterLevel = currentWaterLevel;
+    let totalDisplacedVolume = 0;
+
+    for (const obj of objects) {
+      if (obj.disappeared) continue;
+      const pos = obj.body.translation();
+      const dx = pos.x - WATER_CX;
+      const dz = pos.z - WATER_CZ;
+      const dist2D = Math.sqrt(dx * dx + dz * dz);
+      if (dist2D > WATER_RADIUS) continue;
+
+      const terrainHeight = heightAt(pos.x, pos.z);
+      if (terrainHeight >= waterLevel) continue;
+
+      const objBottom = pos.y - obj.physRadius;
+      const objTop = pos.y + obj.physRadius;
+      if (objBottom >= waterLevel) continue;
+
+      // 浸没体积计算 (按形状几何公式)
+      let submergedVolume: number;
+      let submergedFraction: number;
+      if (objTop <= waterLevel) {
+        submergedVolume = obj.volume;
+        submergedFraction = 1.0;
+      } else {
+        const submersionDepth = waterLevel - objBottom;
+        if (obj.type === 'sphere') {
+          const R = obj.physRadius;
+          const h = Math.min(submersionDepth, 2 * R);
+          submergedVolume = Math.PI * h * h * (3 * R - h) / 3;
+          submergedFraction = submergedVolume / obj.volume;
+        } else if (obj.type === 'cone') {
+          const H = obj.physRadius * 2;
+          const rSq = obj.crossSection;
+          const h = Math.max(0, Math.min(submersionDepth, H));
+          submergedVolume = rSq * h * (1 - h / H + h * h / (3 * H * H));
+          submergedFraction = submergedVolume / obj.volume;
+        } else {
+          submergedFraction = Math.max(0, Math.min(1, submersionDepth / (obj.physRadius * 2)));
+          submergedVolume = obj.volume * submergedFraction;
+        }
+      }
+
+      // 累计排开体积
+      totalDisplacedVolume += submergedVolume;
+
+      // 浮力 impulse = ρ_water × V_submerged × g × dt
+      const buoyancyImpulse = WATER_DENSITY * submergedVolume * 10 * dt;
+      obj.body.applyImpulse({ x: 0, y: buoyancyImpulse, z: 0 }, true);
+
+      // 流体阻力 impulse = 0.5 × ρ × Cd × A_submerged × v² × dt
+      const vel = obj.body.linvel();
+      const dragArea = obj.crossSection * submergedFraction;
+      const dragScale = 0.5 * WATER_DENSITY * obj.dragCd * dragArea * dt;
+      obj.body.applyImpulse({
+        x: -dragScale * vel.x * Math.abs(vel.x),
+        y: -dragScale * vel.y * Math.abs(vel.y),
+        z: -dragScale * vel.z * Math.abs(vel.z),
+      }, true);
+
+      // 角阻力: τ = -ρ × L × V_sub × ω × dt
+      const angVel = obj.body.angvel();
+      const charLength = Math.pow(obj.volume, 1 / 3);
+      const angK = WATER_DENSITY * charLength * submergedVolume * dt;
+      obj.body.applyTorqueImpulse({
+        x: -angK * angVel.x,
+        y: -angK * angVel.y,
+        z: -angK * angVel.z,
+      }, true);
+    }
+
+    // 更新水位（物体排开水 → 水位上升）
+    updateWaterLevel(totalDisplacedVolume);
+
+        // Physics step
     world.step();
+
+    // Safety: detect and correct severe terrain penetration
+    // Only intervene when significantly below terrain (Rapier handles normal collision)
+    for (const obj of objects) {
+      if (obj.disappeared) continue;
+      const pos = obj.body.translation();
+      const groundH = heightAt(pos.x, pos.z);
+      const minY = groundH + obj.physRadius;
+      if (pos.y < minY - 1.0) {
+        obj.body.setTranslation({ x: pos.x, y: minY, z: pos.z }, true);
+        const vel = obj.body.linvel();
+        if (vel.y < 0) obj.body.setLinvel({ x: vel.x, y: 0, z: vel.z }, true);
+      }
+    }
 
     // Sync character mesh
     const cp = charBody.translation();
@@ -445,12 +725,21 @@ async function main() {
     renderer.render(scene, camera);
 
     const disappearedCount = objects.filter(o => o.disappeared).length;
-    hud.innerHTML = `WASD 移动 | Q/E 旋转 | 左键推 | 右键拉<br>
+    hud.innerHTML = `WASD 移动 | Q/E 旋转 | 左键长按蓄力推 | 右键长按蓄力拉<br>
 FPS: ${fps} | 物体: 20 | 消失: ${disappearedCount}`;
+
+    // Update charge bar
+    if (chargeMode) {
+      const ct = (performance.now() - chargeStart) / 1000;
+      const maxT = (CHARGE_MAX_V - CHARGE_BASE_V) / CHARGE_RATE;
+      const pct = Math.min(ct / maxT, 1) * 100;
+      chargeBar.style.width = `${pct}%`;
+      chargeBar.style.background = pct > 80 ? '#c44' : pct > 50 ? '#ca4' : '#4a8';
+    }
   }
 
   animate();
-  console.log('[G3] Pure demo v2 (Rapier heightfield) ready — tracking 20 objects');
+  console.log('[G3] Pure demo v5 (volumetric water) ready');
 }
 
 main().catch(console.error);
