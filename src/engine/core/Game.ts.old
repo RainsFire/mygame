@@ -1,0 +1,105 @@
+/**
+ * 游戏主循环 — 引擎入口
+ */
+import { Scene } from './Scene';
+
+export class Game {
+  private canvas: HTMLCanvasElement;
+  private gl: WebGL2RenderingContext;
+  private currentScene: Scene | null = null;
+  private lastTime = 0;
+  private running = false;
+  private _fps = 0;
+  private frameCount = 0;
+  private fpsTimer = 0;
+
+  get fps() { return this._fps; }
+  get scene() { return this.currentScene; }
+  get context() { return this.gl; }
+
+  constructor(canvasId: string = 'game-canvas') {
+    const canvas = document.getElementById(canvasId) as HTMLCanvasElement;
+    if (!canvas) throw new Error(`Canvas #${canvasId} not found`);
+
+    this.canvas = canvas;
+    const gl = canvas.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      premultipliedAlpha: false,
+    });
+    if (!gl) throw new Error('WebGL2 not supported');
+
+    this.gl = gl;
+    this.resize();
+    window.addEventListener('resize', () => this.resize());
+  }
+
+  private resize(): void {
+    const dpr = window.devicePixelRatio || 1;
+    const w = this.canvas.clientWidth;
+    const h = this.canvas.clientHeight;
+    this.canvas.width = w * dpr;
+    this.canvas.height = h * dpr;
+    this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+  }
+
+  switchScene(scene: Scene): void {
+    if (this.currentScene) {
+      this.currentScene.onExit();
+    }
+    this.currentScene = scene;
+    scene.onEnter();
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.lastTime = performance.now();
+    requestAnimationFrame((t) => this.loop(t));
+  }
+
+  stop(): void {
+    this.running = false;
+  }
+
+  private loop(now: number): void {
+    if (!this.running) return;
+
+    const dt = Math.min((now - this.lastTime) / 1000, 0.1); // cap at 100ms
+    this.lastTime = now;
+
+    // FPS 计算
+    this.frameCount++;
+    this.fpsTimer += dt;
+    if (this.fpsTimer >= 1) {
+      this._fps = this.frameCount;
+      this.frameCount = 0;
+      this.fpsTimer = 0;
+    }
+
+    // 更新
+    if (this.currentScene) {
+      this.currentScene.update(dt);
+    }
+
+    // 渲染
+    this.render();
+
+    requestAnimationFrame((t) => this.loop(t));
+  }
+
+  private render(): void {
+    const gl = this.gl;
+    gl.clearColor(0.05, 0.05, 0.1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    if (this.currentScene) {
+      this.currentScene.render(gl);
+    }
+  }
+
+  /** 截图 — AI 调试用 */
+  screenshot(): string {
+    return this.canvas.toDataURL('image/png');
+  }
+}

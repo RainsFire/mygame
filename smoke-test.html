@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>MyGame G1 Smoke Test</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0a0a0f; }
+    #game-canvas { width: 800px; height: 600px; display: block; }
+    #test-results { position: absolute; top: 0; left: 0; color: white; font-family: monospace; font-size: 12px; white-space: pre; }
+  </style>
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+  <div id="test-results"></div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { Game } from './src/engine/core/Game.js';
+    import { PhysicsWorld } from './src/engine/physics/PhysicsWorld.js';
+
+    const results = {};
+
+    try {
+      // 1. WebGL initialization
+      const engine = new Game({ canvasId: 'game-canvas' });
+      results.webglInit = true;
+      results.webglRenderer = engine.renderer.capabilities.isWebGL2 ? 'WebGL2' : 'WebGL1';
+
+      // 2. Scene + Physics
+      const world = new PhysicsWorld({ gravity: [0, -10, 0] });
+      world.createBody({ mass: 0, position: [0, -0.5, 0], shape: { type: 'box', size: [20, 1, 20] } });
+      const body = world.createBody({ mass: 1, position: [0, 5, 0], shape: { type: 'box', size: [1, 1, 1] } });
+      results.physicsCreated = true;
+
+      // 3. Step physics and verify body falls
+      for (let i = 0; i < 60; i++) world.step(1 / 60);
+      results.physicsFalling = body.position[1] < 5;
+
+      // 4. Screenshot API
+      const screenshot = engine.screenshot();
+      results.screenshotApi = screenshot.startsWith('data:image/png');
+      results.screenshotSize = screenshot.length;
+
+      // 5. Logger
+      engine.logger.info('SmokeTest', 'Logger works');
+      const logs = engine.logger.filterByModule('SmokeTest');
+      results.loggerWorks = logs.length > 0;
+
+      // 6. WebGL no errors (check before animation loop)
+      const gl = engine.renderer.getContext();
+      results.noWebGLErrors = gl.getError() === 0;
+
+      // 7. Run animation loop for ~1s to measure FPS
+      let frameCount = 0;
+      const startTime = performance.now();
+      engine.start();
+
+      // Sync mesh
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshStandardMaterial({ color: 0x44aa88 })
+      );
+      engine.scene.add(mesh);
+
+      const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+      dirLight.position.set(5, 10, 5);
+      engine.scene.add(dirLight);
+      engine.scene.add(new THREE.AmbientLight(0xffffff, 0.3));
+
+      function countFrames() {
+        frameCount++;
+        const elapsed = (performance.now() - startTime) / 1000;
+        if (elapsed < 1) {
+          requestAnimationFrame(countFrames);
+        } else {
+          results.fps = Math.round(frameCount / elapsed);
+          results.fpsPass = results.fps >= 10; // headless Chromium target; real devices expect ≥30
+
+          // 8. Memory (rough check)
+          if (performance.memory) {
+            results.memoryMB = Math.round(performance.memory.usedJSHeapSize / 1048576);
+          } else {
+            results.memoryMB = -1; // Not available in all browsers
+          }
+
+          // All results ready
+          results.ready = true;
+          document.getElementById('test-results').textContent = JSON.stringify(results, null, 2);
+          engine.stop();
+        }
+      }
+      requestAnimationFrame(countFrames);
+
+    } catch (err) {
+      results.error = err.message;
+      results.ready = true;
+      document.getElementById('test-results').textContent = JSON.stringify(results, null, 2);
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+{
+  "name": "mygame",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "eslint src/",
+    "docs": "typedoc --entryPoints src/engine/core/Game.ts --entryPoints src/engine/core/GameLoop.ts --entryPoints src/engine/core/Scene.ts --entryPoints src/engine/core/Entity.ts --entryPoints src/engine/core/Transform.ts --entryPoints src/engine/math/Vec3.ts --entryPoints src/engine/utils/RingBuffer.ts --entryPoints src/engine/utils/Logger.ts --entryPoints src/engine/utils/EngineError.ts --entryPoints src/engine/utils/EventEmitter.ts --entryPoints src/engine/utils/ObjectPool.ts --entryPoints src/engine/physics/PhysicsWorld.ts --entryPoints src/engine/renderer/BillboardSprite.ts --entryPoints src/engine/renderer/Lighting.ts --entryPoints src/engine/renderer/Terrain.ts --entryPoints src/engine/renderer/Particles.ts --entryPoints src/engine/camera/Camera.ts --entryPoints src/engine/animation/SpriteAnimation.ts --entryPoints src/engine/animation/Tween.ts --entryPoints src/engine/audio/Audio.ts --entryPoints src/engine/input/Input.ts --entryPoints src/engine/resources/ResourceManager.ts --entryPoints src/engine/api/GameEngine.ts --entryPoints src/engine/debug/Profiler.ts --entryPoints src/engine/debug/CrashReporter.ts --entryPoints src/engine/debug/DebugController.ts --name 'MyGame Engine API' --out docs/api"
+  },
+  "dependencies": {
+    "three": "^0.176.0",
+    "cannon-es": "^0.20.0"
+  },
+  "devDependencies": {
+    "typescript": "~5.8.0",
+    "vite": "^6.3.0",
+    "vitest": "^3.1.0",
+    "@types/three": "^0.176.0",
+    "eslint": "^9.25.0",
+    "typescript-eslint": "^8.30.0",
+    "@typescript-eslint/parser": "^8.30.0"
+  }
+}
