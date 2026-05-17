@@ -69,9 +69,9 @@ async function main() {
   // ============================================================
   // PHYSICAL TERRAIN — Rapier Trimesh (continuous curved surface)
   // ============================================================
-  const GROUP_TERRAIN = (1 << 16) | 4;
-  const GROUP_CHARACTER = (2 << 16) | 4;
-  const GROUP_OBJECTS = (4 << 16) | 7;
+  const GROUP_TERRAIN = (1 << 16) | 12; // mask=12(bits 2,3): 与物体+布料碰撞
+  const GROUP_CHARACTER = (2 << 16) | 12; // mask=12(bits 2,3): 与物体+布料碰撞
+  const GROUP_OBJECTS = (4 << 16) | 15; // mask=15(bits 0,1,2,3): 与所有碰撞包括布料
 
   // Build trimesh from heightfield grid
   const terrainVerts = new Float32Array(VC * VC * 3);
@@ -240,6 +240,108 @@ async function main() {
       .setTranslation(0, 25, 0)
       .setCollisionGroups(GROUP_TERRAIN),
   );
+
+  // ============================================================
+  // CLOTH — 质点-弹簧布料模型（Verlet via Rapier spring joints）
+  // ============================================================
+  const CLOTH_ROWS = 12, CLOTH_COLS = 12;
+  const CLOTH_SPACING = 0.35;  // rest distance between particles (m)
+  const CLOTH_ORIGIN = { x: 6, z: -3 }; // center of cloth on XZ plane
+  const CLOTH_STIFFNESS = 200;
+  const CLOTH_DAMPING = 5;
+  const CLOTH_PARTICLE_RADIUS = 0.15;
+  const CLOTH_DENSITY = 0.3; // light fabric density (relative to water=1)
+
+  const GROUP_CLOTH = (8 << 16) | 15; // groups=8(bit3), mask=15(bits 0,1,2,3) — 与所有碰撞包括自身
+
+  // Create particle bodies — all dynamic, laid flat on XZ plane
+  const clothBodies: RAPIER.RigidBody[] = [];
+  for (let r = 0; r < CLOTH_ROWS; r++) {
+    for (let c = 0; c < CLOTH_COLS; c++) {
+      const px = CLOTH_ORIGIN.x + (c - (CLOTH_COLS - 1) / 2) * CLOTH_SPACING;
+      const pz = CLOTH_ORIGIN.z + (r - (CLOTH_ROWS - 1) / 2) * CLOTH_SPACING;
+      const py = heightAt(px, pz) + CLOTH_PARTICLE_RADIUS + 0.5; // slightly above terrain
+
+      const body = world.createRigidBody(
+        RAPIER.RigidBodyDesc.dynamic()
+          .setTranslation(px, py, pz)
+          .setLinearDamping(0.8)
+          .setAngularDamping(1.0)
+          .setCcdEnabled(true)
+          .setCanSleep(false),
+      );
+
+      const collider = RAPIER.ColliderDesc.ball(CLOTH_PARTICLE_RADIUS)
+        .setDensity(CLOTH_DENSITY)
+        .setFriction(0.5)
+        .setRestitution(0.0)
+        .setCollisionGroups(GROUP_CLOTH);
+      world.createCollider(collider, body);
+
+      clothBodies.push(body);
+    }
+  }
+
+  // Connect neighbors with spring joints
+  function clothIdx(r: number, c: number) { return r * CLOTH_COLS + c; }
+  function addSpring(b1: RAPIER.RigidBody, b2: RAPIER.RigidBody, restLen: number) {
+    const local1 = { x: 0, y: 0, z: 0 }; // anchor at body center
+    const local2 = { x: 0, y: 0, z: 0 };
+    world.createImpulseJoint(
+      RAPIER.JointData.spring(restLen, CLOTH_STIFFNESS, CLOTH_DAMPING, local1, local2),
+      b1, b2, true,
+    );
+  }
+
+  for (let r = 0; r < CLOTH_ROWS; r++) {
+    for (let c = 0; c < CLOTH_COLS; c++) {
+      const i = clothIdx(r, c);
+      // Structural: right
+      if (c + 1 < CLOTH_COLS) addSpring(clothBodies[i], clothBodies[clothIdx(r, c + 1)], CLOTH_SPACING);
+      // Structural: down
+      if (r + 1 < CLOTH_ROWS) addSpring(clothBodies[i], clothBodies[clothIdx(r + 1, c)], CLOTH_SPACING);
+      // Shear: diagonal
+      const diagRest = CLOTH_SPACING * Math.SQRT2;
+      if (r + 1 < CLOTH_ROWS && c + 1 < CLOTH_COLS)
+        addSpring(clothBodies[i], clothBodies[clothIdx(r + 1, c + 1)], diagRest);
+      if (r + 1 < CLOTH_ROWS && c - 1 >= 0)
+        addSpring(clothBodies[i], clothBodies[clothIdx(r + 1, c - 1)], diagRest);
+      // Bend: skip one (for bending resistance)
+      const bendRest = CLOTH_SPACING * 2;
+      if (c + 2 < CLOTH_COLS) addSpring(clothBodies[i], clothBodies[clothIdx(r, c + 2)], bendRest);
+      if (r + 2 < CLOTH_ROWS) addSpring(clothBodies[i], clothBodies[clothIdx(r + 2, c)], bendRest);
+    }
+  }
+
+  // Visual mesh for cloth
+  const clothGeo = new THREE.BufferGeometry();
+  const clothVerts = new Float32Array(CLOTH_ROWS * CLOTH_COLS * 3);
+  const clothUvs = new Float32Array(CLOTH_ROWS * CLOTH_COLS * 2);
+  const clothIndices: number[] = [];
+  for (let r = 0; r < CLOTH_ROWS; r++) {
+    for (let c = 0; c < CLOTH_COLS; c++) {
+      const vi = (r * CLOTH_COLS + c) * 2;
+      clothUvs[vi] = c / (CLOTH_COLS - 1);
+      clothUvs[vi + 1] = 1 - r / (CLOTH_ROWS - 1);
+    }
+  }
+  for (let r = 0; r < CLOTH_ROWS - 1; r++) {
+    for (let c = 0; c < CLOTH_COLS - 1; c++) {
+      const v00 = r * CLOTH_COLS + c;
+      const v10 = v00 + 1;
+      const v01 = v00 + CLOTH_COLS;
+      const v11 = v01 + 1;
+      clothIndices.push(v00, v01, v10, v10, v01, v11);
+    }
+  }
+  clothGeo.setAttribute('position', new THREE.BufferAttribute(clothVerts, 3));
+  clothGeo.setAttribute('uv', new THREE.BufferAttribute(clothUvs, 2));
+  clothGeo.setIndex(clothIndices);
+  const clothMesh = new THREE.Mesh(clothGeo, new THREE.MeshStandardMaterial({
+    color: 0xcc3333, side: THREE.DoubleSide, roughness: 0.8,
+  }));
+  clothMesh.castShadow = true;
+  scene.add(clothMesh);
 
   // ============================================================
   // CHARACTER (Kinematic position-based)
@@ -490,37 +592,101 @@ async function main() {
   window.addEventListener('keydown', (e) => { keys[e.code] = true; });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
 
-  // Charge system: hold mouse to charge, release to throw
-  let chargeStart = 0;
-  let chargeMode: 'push' | 'pull' | null = null;
-  let chargeHud = document.createElement('div');
-  chargeHud.style.cssText = 'position:fixed;bottom:60px;left:50%;transform:translateX(-50%);width:200px;height:20px;background:#333;border-radius:4px;overflow:hidden;display:none;';
-  const chargeBar = document.createElement('div');
-  chargeBar.style.cssText = 'height:100%;width:0%;background:#4a8;transition:width 0.05s;';
-  chargeHud.appendChild(chargeBar);
-  document.body.appendChild(chargeHud);
-
   renderer.domElement.addEventListener('mousedown', (e) => {
-    if (chargeMode) return; // already charging
-    chargeStart = performance.now();
-    chargeMode = e.button === 0 ? 'push' : 'pull';
-    chargeHud.style.display = 'block';
-  });
-  renderer.domElement.addEventListener('mouseup', () => {
-    if (!chargeMode) return;
-    const chargeTime = (performance.now() - chargeStart) / 1000; // seconds
-    applyImpulse(chargeMode, chargeTime);
-    chargeMode = null;
-    chargeHud.style.display = 'none';
-    chargeBar.style.width = '0%';
+    if (e.button === 0) applyImpulse('push');
+    if (e.button === 2) applyImpulse('pull');
   });
   renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  // Charge physics: v = baseV + chargeRate × t, capped at maxV
-  // Real throwing: baseball pitcher ~40 m/s, casual ~15 m/s
-  const CHARGE_BASE_V = 5;    // light tap (m/s)
-  const CHARGE_MAX_V = 30;    // full power throw (m/s)
-  const CHARGE_RATE = 16;     // velocity gain per second (m/s/s)
+  // --- Touch controls ---
+  const isMobile = 'ontouchstart' in window;
+  let touchMoveX = 0, touchMoveZ = 0; // joystick output [-1, 1]
+  let joystickTouchId = -1, cameraTouchId = -1;
+  let cameraTouchStartX = 0, cameraTouchStartTheta = 0;
+
+  if (isMobile) {
+    // Joystick (left side)
+    const joyBase = document.createElement('div');
+    joyBase.style.cssText = 'position:fixed;bottom:30px;left:30px;width:120px;height:120px;border-radius:50%;background:rgba(255,255,255,0.15);border:2px solid rgba(255,255,255,0.3);touch-action:none;';
+    const joyKnob = document.createElement('div');
+    joyKnob.style.cssText = 'position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:44px;height:44px;border-radius:50%;background:rgba(255,255,255,0.5);pointer-events:none;';
+    joyBase.appendChild(joyKnob);
+    document.body.appendChild(joyBase);
+
+    joyBase.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      const t = e.changedTouches[0];
+      joystickTouchId = t.identifier;
+      updateJoystick(t);
+    });
+    joyBase.addEventListener('touchmove', (e) => {
+      e.preventDefault();
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === joystickTouchId) {
+          updateJoystick(e.changedTouches[i]);
+          break;
+        }
+      }
+    });
+    joyBase.addEventListener('touchend', (e) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === joystickTouchId) {
+          joystickTouchId = -1;
+          touchMoveX = 0; touchMoveZ = 0;
+          joyKnob.style.transform = 'translate(-50%,-50%)';
+          break;
+        }
+      }
+    });
+
+    function updateJoystick(t: Touch) {
+      const rect = joyBase.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const maxR = rect.width / 2 - 22;
+      let dx = t.clientX - cx, dy = t.clientY - cy;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > maxR) { dx = dx / dist * maxR; dy = dy / dist * maxR; }
+      joyKnob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+      touchMoveX = dx / maxR;  // [-1, 1]
+      touchMoveZ = dy / maxR;  // [-1, 1]
+    }
+
+    // Push/Pull buttons (right side)
+    function makeBtn(label: string, color: string, mode: 'push' | 'pull') {
+      const btn = document.createElement('div');
+      btn.textContent = label;
+      btn.style.cssText = `position:fixed;bottom:${mode === 'push' ? 30 : 90}px;right:30px;width:60px;height:50px;border-radius:10px;background:${color};color:#fff;font-size:14px;font-weight:bold;display:flex;align-items:center;justify-content:center;touch-action:none;user-select:none;`;
+      btn.addEventListener('touchstart', (e) => { e.preventDefault(); applyImpulse(mode); });
+      document.body.appendChild(btn);
+    }
+    makeBtn('推', 'rgba(80,160,80,0.7)', 'push');
+    makeBtn('拉', 'rgba(80,80,200,0.7)', 'pull');
+
+    // Camera rotate: swipe on canvas (not on joystick or buttons)
+    renderer.domElement.addEventListener('touchstart', (e) => {
+      if (e.touches.length === 1 && joystickTouchId === -1) {
+        const t = e.changedTouches[0];
+        cameraTouchId = t.identifier;
+        cameraTouchStartX = t.clientX;
+        cameraTouchStartTheta = camTheta;
+      }
+    });
+    renderer.domElement.addEventListener('touchmove', (e) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === cameraTouchId) {
+          const dx = e.changedTouches[i].clientX - cameraTouchStartX;
+          camTheta = cameraTouchStartTheta - dx * 0.005;
+          break;
+        }
+      }
+    });
+    renderer.domElement.addEventListener('touchend', (e) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === cameraTouchId) { cameraTouchId = -1; break; }
+      }
+    });
+  }
 
   // ============================================================
   // CAMERA
@@ -533,13 +699,12 @@ async function main() {
   // ============================================================
   const RANGE = 1.5;
 
-  function applyImpulse(mode: 'push' | 'pull', chargeTime: number) {
+  function applyImpulse(mode: 'push' | 'pull') {
     const cp = charBody.translation();
     const fwd = new THREE.Vector3(0, 0, -1).applyAxisAngle(new THREE.Vector3(0, 1, 0), camTheta);
     const dir = mode === 'push' ? fwd : fwd.clone().negate();
-    const targetV = mode === 'push'
-      ? Math.min(CHARGE_BASE_V + CHARGE_RATE * chargeTime, CHARGE_MAX_V)
-      : Math.min(CHARGE_BASE_V * 0.6 + CHARGE_RATE * 0.6 * chargeTime, CHARGE_MAX_V * 0.6);
+    // J = m × Δv: push 30 m/s, pull 18 m/s
+    const targetV = mode === 'push' ? 30 : 18;
 
     for (const obj of objects) {
       if (obj.disappeared) continue;
@@ -549,8 +714,23 @@ async function main() {
       const dist = Math.sqrt(dx * dx + dz * dz);
       if (dist > RANGE) continue;
       const m = obj.mass;
-      const liftV = mode === 'push' ? Math.min(1 + chargeTime * 2, 5) : 0;
       obj.body.applyImpulse(
+        { x: dir.x * m * targetV, y: mode === 'push' ? m * 5 : 0, z: dir.z * m * targetV },
+        true,
+      );
+    }
+
+    // Also push nearby cloth particles
+    const CLOTH_RANGE = 2.5;
+    for (const cb of clothBodies) {
+      const pos = cb.translation();
+      const dx = pos.x - cp.x;
+      const dz = pos.z - cp.z;
+      const distXZ = Math.sqrt(dx * dx + dz * dz);
+      if (distXZ > CLOTH_RANGE) continue;
+      const m = cb.mass();
+      const liftV = mode === 'push' ? 12 : 4; // throw cloth upward
+      cb.applyImpulse(
         { x: dir.x * m * targetV, y: m * liftV, z: dir.z * m * targetV },
         true,
       );
@@ -578,8 +758,8 @@ async function main() {
     if (ft >= 1) { fps = fc; fc = 0; ft = 0; }
 
     // Character movement (kinematic — set next position)
-    const mx = (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0) - (keys['KeyA'] || keys['ArrowLeft'] ? 1 : 0);
-    const mz = (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0) - (keys['KeyW'] || keys['ArrowUp'] ? 1 : 0);
+    const mx = (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0) - (keys['KeyA'] || keys['ArrowLeft'] ? 1 : 0) + touchMoveX;
+    const mz = (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0) - (keys['KeyW'] || keys['ArrowUp'] ? 1 : 0) + touchMoveZ;
 
     const charPos = charBody.translation();
     let newX = charPos.x;
@@ -696,6 +876,18 @@ async function main() {
       }
     }
 
+    // Cloth terrain safety: prevent particles from sinking through trimesh
+    for (const cb of clothBodies) {
+      const pos = cb.translation();
+      const groundH = heightAt(pos.x, pos.z);
+      const minY = groundH + CLOTH_PARTICLE_RADIUS;
+      if (pos.y < minY) {
+        cb.setTranslation({ x: pos.x, y: minY, z: pos.z }, true);
+        const vel = cb.linvel();
+        if (vel.y < 0) cb.setLinvel({ x: vel.x, y: 0, z: vel.z }, true);
+      }
+    }
+
     // Sync character mesh
     const cp = charBody.translation();
     charMesh.position.set(cp.x, cp.y, cp.z);
@@ -707,6 +899,17 @@ async function main() {
       const rot = obj.body.rotation();
       obj.mesh.position.set(pos.x, pos.y, pos.z);
       obj.mesh.quaternion.set(rot.x, rot.y, rot.z, rot.w);
+    }
+
+    // Sync cloth mesh
+    {
+      const posAttr = clothGeo.attributes.position as THREE.BufferAttribute;
+      for (let i = 0; i < clothBodies.length; i++) {
+        const p = clothBodies[i].translation();
+        posAttr.setXYZ(i, p.x, p.y, p.z);
+      }
+      posAttr.needsUpdate = true;
+      clothGeo.computeVertexNormals();
     }
 
     // Check disappearance
@@ -725,17 +928,8 @@ async function main() {
     renderer.render(scene, camera);
 
     const disappearedCount = objects.filter(o => o.disappeared).length;
-    hud.innerHTML = `WASD 移动 | Q/E 旋转 | 左键长按蓄力推 | 右键长按蓄力拉<br>
+    hud.innerHTML = `WASD 移动 | Q/E 旋转 | 左键推 | 右键拉<br>
 FPS: ${fps} | 物体: 20 | 消失: ${disappearedCount}`;
-
-    // Update charge bar
-    if (chargeMode) {
-      const ct = (performance.now() - chargeStart) / 1000;
-      const maxT = (CHARGE_MAX_V - CHARGE_BASE_V) / CHARGE_RATE;
-      const pct = Math.min(ct / maxT, 1) * 100;
-      chargeBar.style.width = `${pct}%`;
-      chargeBar.style.background = pct > 80 ? '#c44' : pct > 50 ? '#ca4' : '#4a8';
-    }
   }
 
   animate();
